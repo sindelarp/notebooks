@@ -33,6 +33,8 @@ Sources (HF datasets):
                     aggregated upstream).
   Finnish           finnish_lm_eval_results/ (FIN-bench v2 lm-eval JSONs),
                     5-shot, each benchmark averaged over its 5 prompts.
+  Sensemaking       sensemaking_lm_eval_results,
+                    3-shot, single prompt, accuracy.
 Tasks are kept only when every model of the category has them. Translation
 metrics (BLEU / chrF, 0-100) go to a separate panel and are left out of AVG.
 
@@ -200,6 +202,7 @@ MULTILINGUAL_MODELS = {
     "Qwen/Qwen3.5-9B-Base": "Qwen3.5 9B",
     "meta-llama/Llama-3.1-8B": "Llama 3.1 8B",
 }
+
 # NorEval covers ~80 models; the baselines are picked automatically as those
 # also used for English / German (see norwegian_models).
 NOREVAL_PRELUDE = {"openeurollm/prelude-base": "Prelude 9B + 2T anneal"}
@@ -314,6 +317,21 @@ WORDS = {   # per "_"-separated word; unlisted words are capitalised
 LANG = {"nob": "NB", "nno": "NN", "eng": "EN", "sme": "SME"}
 PAIR_RE = re.compile(r"^(tatoeba|norsumm)_([a-z]{3})_([a-z]{3})(?:_translation)?$")
 
+#Sensemaking constants
+
+SENSEMAKING_DIR = "sensemaking_lm_eval_results"
+SENSEMAKING_METRIC = "acc"
+RUBRIC_RE = re.compile(r"^rubric_rating_(.+?)_([a-z]{2,3})(?:_[A-Za-z]{4})?$")
+
+SENSEMAKING_MULTILINGUAL_MODELS = {
+    "openeurollm/prelude-base": "Prelude 9B",
+    "utter-project/EuroLLM1.5-9B-Base": "EuroLLM 1.5 9B",
+    "swiss-ai/Apertus-v1.5-8B-base": "Apertus 8B",
+    "allenai/Olmo-3-1025-7B": "Olmo 3 7B",
+    "marin-community/marin-8b-base": "Marin 8B",
+    "Qwen/Qwen3.5-9B-Base": "Qwen3.5 9B",
+    "meta-llama/Llama-3.1-8B": "Llama 3.1 8B",
+}
 
 def pretty_group(group: str) -> str:
     """Display name: ARC Challenge_mt -> ARC Challenge MT, deu_mmlu_pro_mc ->
@@ -506,6 +524,64 @@ def load_finnish() -> pd.DataFrame:
                    translation=False)
     return finish(df, FINNISH_MODELS)
 
+
+def load_sensemaking() -> pd.DataFrame:
+    def get_paths(root):
+        return sorted(glob.glob(
+        os.path.join(root, SENSEMAKING_DIR, "**", "*.json"),
+        recursive=True))
+    from huggingface_hub import snapshot_download
+    root = snapshot_download(REPO_ID, repo_type="dataset",
+                                allow_patterns=[f"{FINNISH_DIR}/*/*.json"])
+    if not get_paths(root):
+        print(f"no files downloaded, falling back to {HERE}")
+        root = HERE
+    assert os.listdir(root), f"no files under {root}"
+    paths = get_paths(root)
+    rows = []
+    model_tasks = {}
+    for path in paths:
+        with open(path) as f:
+            result = json.load(f)
+        args = result["config"]["model_args"]
+        if isinstance(args, str):
+            args = dict(kv.split("=", 1) for kv in args.split(","))
+        pretrained = args.get("pretrained") or result.get("model_name")
+        model_name = result.get("model_name") or pretrained
+        rev = args.get("revision") or result["config"].get("model_revision")
+        rev = None if rev in (None, "", "main") else rev
+        model_tasks.setdefault(model_name, set()).update(result["results"].keys())
+        for task, res in result["results"].items():
+            metric_key = f"{SENSEMAKING_METRIC},none"
+            if metric_key not in res:
+                continue
+            m = RUBRIC_RE.match(task)
+            domain = (" ".join(w.capitalize() for w in m.group(1).split("_")) if m else task)
+            lang = (m.group(2).capitalize())
+            rows.append((
+                pretrained,
+                rev,
+                domain,
+                lang,
+                task,
+                res[metric_key],
+                result["date"],
+            ))
+    df = pd.DataFrame(
+        rows,
+        columns=[
+            "series", "checkpoint", "domain",
+            "lang", "task", "score", "date",
+        ],
+    )
+    df = df.sort_values("date").drop_duplicates(["series", "task"], keep="last")
+    df["group"] = df["lang"] if df["lang"].nunique() > 1 else df["domain"]
+    df["tokens"] = [
+        tokens_trained(s, c) if s in TOKENS_PER_STEP else None
+        for s, c in zip(df["series"], df["checkpoint"])
+    ]
+    df["translation"] = False
+    return finish(df, SENSEMAKING_MULTILINGUAL_MODELS)
 
 # --- table and plot ----------------------------------------------------------
 
@@ -778,6 +854,7 @@ def main():
         "German": lambda: load_eng_deu("deu"),
         "Norwegian": load_norwegian,
         "Finnish": load_finnish,
+	    "Sensemaking": load_sensemaking
     }
     sections = []
     for name, load in groups.items():
